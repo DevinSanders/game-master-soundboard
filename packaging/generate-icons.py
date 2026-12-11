@@ -43,25 +43,57 @@ def square_pad(im: Image.Image) -> Image.Image:
     return canvas
 
 
+def build_dib_entry_bytes(im: Image.Image) -> bytes:
+    """Encode an RGBA image as a Windows 32-bit BGRA DIB (XOR + 1-bit AND mask)."""
+    sz = im.width
+    rgba = im.convert("RGBA")
+    r, g, b, a = rgba.split()
+
+    # ICO DIBs store rows bottom-up in BGRA order, with biHeight = 2 * sz
+    # (covering both the XOR color bitmap and the 1-bit AND mask).
+    xor_bytes = Image.merge("RGBA", (b, g, r, a)).transpose(Image.FLIP_TOP_BOTTOM).tobytes()
+
+    row_stride = ((sz + 31) // 32) * 4
+    and_mask = bytearray(row_stride * sz)
+    alpha_flipped = a.transpose(Image.FLIP_TOP_BOTTOM).tobytes()
+    for y in range(sz):
+        row_off = y * row_stride
+        pix_off = y * sz
+        for x in range(sz):
+            if alpha_flipped[pix_off + x] == 0:
+                and_mask[row_off + (x >> 3)] |= 0x80 >> (x & 7)
+
+    header = struct.pack("<IiiHHIIiiII", 40, sz, sz * 2, 1, 32, 0, len(xor_bytes), 0, 0, 0, 0)
+    return header + xor_bytes + bytes(and_mask)
+
+
 def build_ico_bytes(im_square: Image.Image, sizes: list[int]) -> bytes:
-    """Pack PNG-encoded ICO entries in exact descending order so entry 0 is largest."""
+    """Pack ICO entries in descending order: PNG for 256×256, 32-bit DIB for < 256.
+
+    Windows Shell / Win32 HICON loaders (Explorer, shortcuts, taskbar) expect
+    uncompressed DIB entries for sizes under 256×256; PNG-only small entries
+    can fail or render inconsistently outside modern XAML decoders.
+    """
     payloads: list[tuple[int, bytes]] = []
     for sz in sizes:
         resized = im_square.resize((sz, sz), Image.LANCZOS)
-        buf = io.BytesIO()
-        resized.save(buf, format="PNG", optimize=True)
-        payloads.append((sz, buf.getvalue()))
+        if sz >= 256:
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            payloads.append((sz, buf.getvalue()))
+        else:
+            payloads.append((sz, build_dib_entry_bytes(resized)))
 
     header = struct.pack("<HHH", 0, 1, len(payloads))
     offset = 6 + 16 * len(payloads)
     directory = bytearray()
     data = bytearray()
 
-    for sz, png_bytes in payloads:
+    for sz, entry_bytes in payloads:
         dim = 0 if sz == 256 else sz
-        directory += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_bytes), offset)
-        data += png_bytes
-        offset += len(png_bytes)
+        directory += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(entry_bytes), offset)
+        data += entry_bytes
+        offset += len(entry_bytes)
 
     return header + bytes(directory) + bytes(data)
 

@@ -20,6 +20,11 @@
     <IsPackable>true</IsPackable>
     <PackageId>SoundBoard.PluginApi</PackageId>
     <Version>1.0.0</Version>
+    <!-- App releases pass -p:Version=<app-ver> globally (e.g. 0.1.0), which would
+         otherwise downgrade SoundBoard.PluginApi.dll's AssemblyVersion and break
+         plugins compiled against 1.0.0.0. Keep AssemblyVersion pinned to the SDK
+         contract version unless building an actual SDK release. -->
+    <AssemblyVersion Condition="'$(IsSdkRelease)' != 'true'">1.0.0.0</AssemblyVersion>
     <Authors>Game Master Sound Board contributors</Authors>
     <Description>Plugin and theme SDK for Game Master Sound Board. Implement IPlugin and one of the marker interfaces (IAudioCodecPlugin, IAudioSamplerPlugin, IAudioBridgePlugin, IThemePlugin, IUIExtensionPlugin) to extend the app.</Description>
     <PackageTags>soundboard;plugin;sdk;theme;audio;ttrpg</PackageTags>

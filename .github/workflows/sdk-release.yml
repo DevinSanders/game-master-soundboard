@@ -87,6 +87,7 @@ jobs:
           dotnet pack SoundBoard.PluginApi/SoundBoard.PluginApi.csproj \
             --configuration Release \
             -p:Version=${{ steps.ver.outputs.version }} \
+            -p:IsSdkRelease=true \
             --output nupkgs
 
       - name: Authenticate to nuget.org (Trusted Publishing / OIDC)

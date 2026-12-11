@@ -51,6 +51,7 @@ WizardStyle=modern
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\SoundBoard.UI\Assets\app-icon.ico
+ChangesAssociations=yes
 ; SignTool=signpath_signtool       ; Uncomment + configure when SignPath signing is wired up.
 
 [Languages]

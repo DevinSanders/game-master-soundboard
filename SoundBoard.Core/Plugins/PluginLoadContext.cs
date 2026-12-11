@@ -47,7 +47,10 @@ public class PluginLoadContext : AssemblyLoadContext
     {
         // Defer to the default ALC for anything the host already has —
         // ensures shared contract types are the SAME Type object on both
-        // sides of the plugin/host boundary.
+        // sides of the plugin/host boundary. Return hostLoaded directly
+        // rather than null: returning null falls back to Default ALC
+        // resolution, which rejects requestedVersion > hostVersion with
+        // FileLoadException instead of binding to the host's loaded copy.
         if (TryGetDefaultLoaded(assemblyName, out var hostLoaded))
         {
             // If the plugin asked for a NEWER version than what the host
@@ -66,7 +69,7 @@ public class PluginLoadContext : AssemblyLoadContext
                     $"but host has v{hostVer} loaded. Plugin will bind to the host's older copy; " +
                     $"MissingMethodException at runtime is the symptom of an actual incompatibility.");
             }
-            return null;
+            return hostLoaded;
         }
 
         // Resolver-driven path (uses .deps.json). Returns null if the dep
