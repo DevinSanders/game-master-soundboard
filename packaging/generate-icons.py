@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Generate platform icon assets from SoundBoard.UI/Assets/app-icon.ico.
+Generate platform icon assets from packaging/app-icon.png (1024×1024 RGBA master).
 
 Outputs:
+  SoundBoard.UI/Assets/app-icon.ico — multi-resolution Windows / Avalonia icon
   packaging/linux/gmsoundboard.png  — 256×256 PNG for AppImage / .deb / .rpm
   packaging/macos/app-icon.icns     — multi-resolution Apple Icon
 
@@ -16,14 +17,20 @@ release-to-release.
 
 from __future__ import annotations
 
+import io
+import struct
 import sys
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "SoundBoard.UI" / "Assets" / "app-icon.ico"
+SOURCE = ROOT / "packaging" / "app-icon.png"
+WINDOWS_ICO = ROOT / "SoundBoard.UI" / "Assets" / "app-icon.ico"
 LINUX_PNG = ROOT / "packaging" / "linux" / "gmsoundboard.png"
 MACOS_ICNS = ROOT / "packaging" / "macos" / "app-icon.icns"
+
+ICO_SIZES = [256, 128, 64, 48, 32, 24, 16]
+ICNS_SIZES = [(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)]
 
 
 def square_pad(im: Image.Image) -> Image.Image:
@@ -36,28 +43,70 @@ def square_pad(im: Image.Image) -> Image.Image:
     return canvas
 
 
+def build_ico_bytes(im_square: Image.Image, sizes: list[int]) -> bytes:
+    """Pack PNG-encoded ICO entries in exact descending order so entry 0 is largest."""
+    payloads: list[tuple[int, bytes]] = []
+    for sz in sizes:
+        resized = im_square.resize((sz, sz), Image.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG", optimize=True)
+        payloads.append((sz, buf.getvalue()))
+
+    header = struct.pack("<HHH", 0, 1, len(payloads))
+    offset = 6 + 16 * len(payloads)
+    directory = bytearray()
+    data = bytearray()
+
+    for sz, png_bytes in payloads:
+        dim = 0 if sz == 256 else sz
+        directory += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_bytes), offset)
+        data += png_bytes
+        offset += len(png_bytes)
+
+    return header + bytes(directory) + bytes(data)
+
+
+def build_macos_dock_canvas(im_square: Image.Image) -> Image.Image:
+    """Apply Big Sur+ Dock padding (856×856 on 1024×1024) with a subtle soft shadow."""
+    canvas_size = 1024
+    art_size = 856
+    art = im_square.resize((art_size, art_size), Image.LANCZOS)
+    x = (canvas_size - art_size) // 2
+    y = (canvas_size - art_size) // 2
+
+    # Soft drop shadow derived from the icon's alpha silhouette.
+    alpha = art.getchannel("A")
+    shadow_alpha = alpha.point(lambda p: int(p * (75 / 255)))
+    shadow_layer = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    shadow_fill = Image.new("RGBA", (art_size, art_size), (0, 0, 0, 255))
+    shadow_fill.putalpha(shadow_alpha)
+    shadow_layer.paste(shadow_fill, (x, y + 10))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
+
+    fg_layer = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    fg_layer.paste(art, (x, y), art)
+    return Image.alpha_composite(shadow_layer, fg_layer)
+
+
 def main() -> int:
     if not SOURCE.exists():
         print(f"ERROR: source icon not found at {SOURCE}", file=sys.stderr)
         return 1
 
-    # Pillow's ICO reader returns the largest embedded image when you call .convert()
-    # or iterate over .size. We grab it explicitly to make sure we're not stuck on
-    # a tiny embedded variant.
     with Image.open(SOURCE) as src:
-        # Force the highest-resolution sub-image. .ico stores multiple sizes; .size
-        # at open() is the first/default, not necessarily the largest.
-        if hasattr(src, "sizes"):
-            largest = max(src.sizes())
-            src.size = largest
         im = src.convert("RGBA").copy()
 
-    print(f"Source: {SOURCE.name} ({im.width}×{im.height})")
+    print(f"Source: {SOURCE.relative_to(ROOT)} ({im.width}×{im.height})")
 
-    # Pad to square — the source is 235×256, not square, and both target formats
-    # work best with square inputs.
     im_square = square_pad(im)
-    print(f"Padded to square: {im_square.width}×{im_square.height}")
+    if im_square.width != im.width or im_square.height != im.height:
+        print(f"Padded to square: {im_square.width}×{im_square.height}")
+
+    # ── Windows / Avalonia ICO ────────────────────────────────────────────
+    WINDOWS_ICO.parent.mkdir(parents=True, exist_ok=True)
+    ico_bytes = build_ico_bytes(im_square, ICO_SIZES)
+    WINDOWS_ICO.write_bytes(ico_bytes)
+    print(f"Wrote {WINDOWS_ICO.relative_to(ROOT)} ({WINDOWS_ICO.stat().st_size:,} bytes)")
 
     # ── Linux PNG ─────────────────────────────────────────────────────────
     LINUX_PNG.parent.mkdir(parents=True, exist_ok=True)
@@ -66,17 +115,9 @@ def main() -> int:
     print(f"Wrote {LINUX_PNG.relative_to(ROOT)} ({LINUX_PNG.stat().st_size:,} bytes)")
 
     # ── macOS ICNS ────────────────────────────────────────────────────────
-    # Pillow's ICNS writer embeds multiple sizes from a single input. It picks
-    # which ones to include based on what Apple's format defines (16, 32, 64,
-    # 128, 256, 512, 1024). We upscale the input to 1024 so all sizes have a
-    # high-quality source to resample from.
     MACOS_ICNS.parent.mkdir(parents=True, exist_ok=True)
-    macos_source = im_square.resize((1024, 1024), Image.LANCZOS)
-    macos_source.save(
-        MACOS_ICNS,
-        format="ICNS",
-        sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)],
-    )
+    macos_source = build_macos_dock_canvas(im_square)
+    macos_source.save(MACOS_ICNS, format="ICNS", sizes=ICNS_SIZES)
     print(f"Wrote {MACOS_ICNS.relative_to(ROOT)} ({MACOS_ICNS.stat().st_size:,} bytes)")
 
     return 0
