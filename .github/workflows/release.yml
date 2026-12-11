@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   # ──────────────────────────────────────────────────────────────────────────
@@ -25,6 +26,7 @@ jobs:
   publish:
     name: Publish (${{ matrix.rid }})
     runs-on: ${{ matrix.os }}
+    environment: Release
     strategy:
       fail-fast: false
       matrix:
@@ -114,6 +116,49 @@ jobs:
           echo "Bundled licenses:"
           ls -la publish/${{ matrix.rid }}/THIRD-PARTY-LICENSES/
 
+      # ────── Windows: Azure Artifact Signing (app binary before packaging) ──────
+      - name: Azure login (Windows signing)
+        if: matrix.rid == 'win-x64' && vars.AZURE_SIGNING_ENDPOINT != ''
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows app executable
+        if: matrix.rid == 'win-x64' && vars.AZURE_SIGNING_ENDPOINT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\publish\win-x64
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify Windows app signature
+        if: matrix.rid == 'win-x64' && vars.AZURE_SIGNING_ENDPOINT != ''
+        shell: pwsh
+        run: |
+          $exe = Get-Item "publish\win-x64\SoundBoard.Desktop.exe"
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "App signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid') {
+            throw "Invalid Authenticode signature on $($exe.FullName): $($sig.Status) - $($sig.StatusMessage)"
+          }
+
       # ────── Manual-install fallback archive (every platform) ──────
       - name: Fallback archive (zip)
         if: matrix.archive == 'zip'
@@ -151,30 +196,162 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = Get-ChildItem artifacts -Filter "GameMasterSoundBoard-Setup-*.exe" | Select-Object -First 1
           "INSTALLER=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          # SHA256 used by the chocolatey job.
+
+      - name: Sign Windows installer
+        if: matrix.rid == 'win-x64' && vars.AZURE_SIGNING_ENDPOINT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\artifacts
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify Windows installer signature and compute SHA256
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem artifacts -Filter "GameMasterSoundBoard-Setup-*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Installer .exe not found in artifacts/" }
+          if (-not [string]::IsNullOrWhiteSpace("${{ vars.AZURE_SIGNING_ENDPOINT }}")) {
+            $sig = Get-AuthenticodeSignature $installer.FullName
+            Write-Host "Installer signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            if ($sig.Status -ne 'Valid') {
+              throw "Invalid Authenticode signature on $($installer.FullName): $($sig.Status) - $($sig.StatusMessage)"
+            }
+          }
           $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash
           "INSTALLER_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      # ────── macOS: .app bundle + .dmg ──────
+      # ────── macOS: .app bundle + .dmg (signed + notarized when configured) ──────
       - name: Build macOS .app + .dmg
         if: startsWith(matrix.rid, 'osx-')
         shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           chmod +x packaging/macos/build-app.sh packaging/macos/build-dmg.sh
           mkdir -p artifacts
+          VERSION="${{ steps.version.outputs.version }}"
+          RID="${{ matrix.rid }}"
+          APP="artifacts/Game Master Sound Board.app"
+          ENTITLEMENTS="packaging/macos/entitlements.plist"
+
           packaging/macos/build-app.sh \
-            "${{ steps.version.outputs.version }}" \
-            "publish/${{ matrix.rid }}" \
+            "$VERSION" \
+            "publish/$RID" \
             "artifacts"
-          packaging/macos/build-dmg.sh \
-            "${{ steps.version.outputs.version }}" \
-            "${{ matrix.rid }}" \
-            "artifacts"
-          # Zip the .app for users who want the bundle without mounting a DMG.
-          (cd artifacts && zip -r -q \
-            "GameMasterSoundBoard-${{ steps.version.outputs.version }}-${{ matrix.rid }}-app.zip" \
-            "Game Master Sound Board.app")
-          rm -rf "artifacts/Game Master Sound Board.app"
+
+          if [[ -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -base64 32)"
+
+            printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security default-keychain -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+            # Sign inside-out: nested Mach-O binaries/dylibs first, then the main executable, then the .app bundle.
+            while IFS= read -r -d '' f; do
+              if file "$f" | grep -q "Mach-O"; then
+                codesign --force --timestamp --options runtime \
+                  --keychain "$KEYCHAIN_PATH" \
+                  --sign "$MACOS_SIGN_IDENTITY" "$f"
+              fi
+            done < <(find "$APP/Contents/MacOS" -type f ! -name "SoundBoard.Desktop" -print0)
+
+            codesign --force --timestamp --options runtime \
+              --entitlements "$ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$MACOS_SIGN_IDENTITY" "$APP/Contents/MacOS/SoundBoard.Desktop"
+
+            codesign --force --timestamp --options runtime \
+              --entitlements "$ENTITLEMENTS" \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$MACOS_SIGN_IDENTITY" "$APP"
+
+            codesign --verify --deep --strict --verbose=2 "$APP"
+
+            notarize_and_check() {
+              local target="$1"
+              local out_json="$RUNNER_TEMP/notary-result.json"
+              xcrun notarytool submit "$target" \
+                --key "$RUNNER_TEMP/AuthKey.p8" \
+                --key-id "$APPLE_API_KEY_ID" \
+                --issuer "$APPLE_API_ISSUER_ID" \
+                --wait \
+                --output-format json > "$out_json"
+              cat "$out_json"
+              local status id
+              status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$out_json")"
+              id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$out_json")"
+              if [[ "$status" != "Accepted" ]]; then
+                echo "::error::Notarization failed for $target (status=$status, id=$id)"
+                if [[ -n "$id" ]]; then
+                  xcrun notarytool log "$id" \
+                    --key "$RUNNER_TEMP/AuthKey.p8" \
+                    --key-id "$APPLE_API_KEY_ID" \
+                    --issuer "$APPLE_API_ISSUER_ID" || true
+                fi
+                exit 1
+              fi
+            }
+
+            ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize-app.zip"
+            notarize_and_check "$RUNNER_TEMP/notarize-app.zip"
+            xcrun stapler staple "$APP"
+            xcrun stapler validate "$APP"
+            spctl --assess --type exec --verbose=4 "$APP"
+
+            ditto -c -k --keepParent "$APP" "artifacts/GameMasterSoundBoard-${VERSION}-${RID}-app.zip"
+
+            packaging/macos/build-dmg.sh "$VERSION" "$RID" "artifacts"
+            DMG="artifacts/GameMasterSoundBoard-${VERSION}-${RID}.dmg"
+            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$MACOS_SIGN_IDENTITY" "$DMG"
+            notarize_and_check "$DMG"
+            xcrun stapler staple "$DMG"
+            xcrun stapler validate "$DMG"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+          else
+            echo "MACOS_CERT_P12_BASE64 not set — building unsigned macOS artifacts."
+            packaging/macos/build-dmg.sh "$VERSION" "$RID" "artifacts"
+            (cd artifacts && zip -r -q \
+              "GameMasterSoundBoard-${VERSION}-${RID}-app.zip" \
+              "Game Master Sound Board.app")
+          fi
+
+          rm -rf "$APP"
+
+      - name: Clean up macOS signing credentials
+        if: always() && startsWith(matrix.rid, 'osx-')
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/app-signing.keychain-db" "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/notarize-app.zip" "$RUNNER_TEMP/notary-result.json"
 
       # ────── Linux: AppImage (x64 only) + .deb + .rpm (both arches) ──────
       # Both Linux RIDs cross-compile on the x86_64 ubuntu runner. fpm only
