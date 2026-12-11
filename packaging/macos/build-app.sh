@@ -38,6 +38,15 @@ mkdir -p "$APP_PATH/Contents/Resources"
 # Copy the publish output into Contents/MacOS.
 cp -R "$PUBLISH_DIR"/* "$APP_PATH/Contents/MacOS/"
 
+# Apple codesign rejects non-code assets inside Contents/MacOS/ — move
+# third-party license notices into Contents/Resources/ and strip PDB/XML files.
+if [[ -d "$APP_PATH/Contents/MacOS/THIRD-PARTY-LICENSES" ]]; then
+    rm -rf "$APP_PATH/Contents/Resources/THIRD-PARTY-LICENSES"
+    mv "$APP_PATH/Contents/MacOS/THIRD-PARTY-LICENSES" "$APP_PATH/Contents/Resources/THIRD-PARTY-LICENSES"
+fi
+find "$APP_PATH/Contents/MacOS" -maxdepth 1 \( -name '*.pdb' -o -name '*.xml' \) -delete
+ls -la "$APP_PATH/Contents/MacOS"
+
 # Make the main executable executable. dotnet publish usually sets this,
 # but copying through some workflows strips the bit.
 chmod +x "$APP_PATH/Contents/MacOS/SoundBoard.Desktop"

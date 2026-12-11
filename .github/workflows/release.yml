@@ -276,7 +276,8 @@ jobs:
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
-            # Sign inside-out: nested Mach-O binaries/dylibs first, then the main executable, then the .app bundle.
+            # Sign inside-out: nested Mach-O binaries/dylibs first, then the .app bundle
+            # (signing $APP signs its CFBundleExecutable SoundBoard.Desktop and seals Contents/Resources).
             while IFS= read -r -d '' f; do
               if file "$f" | grep -q "Mach-O"; then
                 codesign --force --timestamp --options runtime \
@@ -284,11 +285,6 @@ jobs:
                   --sign "$MACOS_SIGN_IDENTITY" "$f"
               fi
             done < <(find "$APP/Contents/MacOS" -type f ! -name "SoundBoard.Desktop" -print0)
-
-            codesign --force --timestamp --options runtime \
-              --entitlements "$ENTITLEMENTS" \
-              --keychain "$KEYCHAIN_PATH" \
-              --sign "$MACOS_SIGN_IDENTITY" "$APP/Contents/MacOS/SoundBoard.Desktop"
 
             codesign --force --timestamp --options runtime \
               --entitlements "$ENTITLEMENTS" \
