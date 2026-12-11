@@ -77,6 +77,7 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         {
             if (Track == null || System.Math.Abs(Track.Volume - value) < 0.0001) return;
             Track.Volume = (float)value;
+            ApplyLiveToActiveTrack(volume: (float)value);
             ScheduleSave();
             OnPropertyChanged();
         }
@@ -89,6 +90,7 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         {
             if (Track == null || Track.IsLooping == value) return;
             Track.IsLooping = value;
+            ApplyLiveToActiveTrack(isLooping: value);
             ScheduleSave();
             OnPropertyChanged();
         }
@@ -137,12 +139,10 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         get => Track?.FadeInDuration.TotalSeconds ?? 0;
         set
         {
-            if (Track != null)
-            {
-                Track.FadeInDuration = TimeSpan.FromSeconds(value);
-                ScheduleSave();
-                OnPropertyChanged(nameof(FadeInSeconds));
-            }
+            if (Track == null || Math.Abs(Track.FadeInDuration.TotalSeconds - value) < 0.0001) return;
+            Track.FadeInDuration = TimeSpan.FromSeconds(value);
+            ScheduleSave();
+            OnPropertyChanged(nameof(FadeInSeconds));
         }
     }
 
@@ -151,12 +151,11 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         get => Track?.FadeOutDuration.TotalSeconds ?? 0;
         set
         {
-            if (Track != null)
-            {
-                Track.FadeOutDuration = TimeSpan.FromSeconds(value);
-                ScheduleSave();
-                OnPropertyChanged(nameof(FadeOutSeconds));
-            }
+            if (Track == null || Math.Abs(Track.FadeOutDuration.TotalSeconds - value) < 0.0001) return;
+            Track.FadeOutDuration = TimeSpan.FromSeconds(value);
+            ApplyLiveToActiveTrack(fadeOut: Track.FadeOutDuration);
+            ScheduleSave();
+            OnPropertyChanged(nameof(FadeOutSeconds));
         }
     }
 
@@ -165,12 +164,11 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         get => Track?.StartDelay.TotalSeconds ?? 0;
         set
         {
-            if (Track != null)
-            {
-                Track.StartDelay = TimeSpan.FromSeconds(value);
-                ScheduleSave();
-                OnPropertyChanged(nameof(StartDelaySeconds));
-            }
+            if (Track == null || Math.Abs(Track.StartDelay.TotalSeconds - value) < 0.0001) return;
+            Track.StartDelay = TimeSpan.FromSeconds(value);
+            ApplyLiveToActiveTrack(startDelay: Track.StartDelay);
+            ScheduleSave();
+            OnPropertyChanged(nameof(StartDelaySeconds));
         }
     }
 
@@ -181,14 +179,13 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         get => Track?.StartPoint?.TotalSeconds ?? 0;
         set
         {
-            if (Track != null)
-            {
-                Track.StartPoint = value > 0 ? TimeSpan.FromSeconds(value) : null;
-                ScheduleSave();
-                OnPropertyChanged(nameof(StartPointSeconds));
-                OnPropertyChanged(nameof(StartPointDisplay));
-                OnPropertyChanged(nameof(PlayableLengthDisplay));
-            }
+            if (Track == null || Math.Abs(StartPointSeconds - value) < 0.0001) return;
+            Track.StartPoint = value > 0 ? TimeSpan.FromSeconds(value) : null;
+            ApplyLiveToActiveTrack(startPoint: Track.StartPoint, updateStartPoint: true);
+            ScheduleSave();
+            OnPropertyChanged(nameof(StartPointSeconds));
+            OnPropertyChanged(nameof(StartPointDisplay));
+            OnPropertyChanged(nameof(PlayableLengthDisplay));
         }
     }
 
@@ -197,15 +194,15 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         get => Track?.EndPoint?.TotalSeconds ?? TotalDurationSeconds;
         set
         {
-            if (Track != null)
-            {
-                // If it's near the end, we can keep it as null (play to end) or just save it
-                Track.EndPoint = (value > 0 && value < TotalDurationSeconds - 0.1) ? TimeSpan.FromSeconds(value) : null;
-                ScheduleSave();
-                OnPropertyChanged(nameof(EndPointSeconds));
-                OnPropertyChanged(nameof(EndPointDisplay));
-                OnPropertyChanged(nameof(PlayableLengthDisplay));
-            }
+            if (Track == null || TotalDurationSeconds <= 0) return;
+            if (Math.Abs(EndPointSeconds - value) < 0.0001) return;
+            // If it's near the end, we can keep it as null (play to end) or just save it
+            Track.EndPoint = (value > 0 && value < TotalDurationSeconds - 0.1) ? TimeSpan.FromSeconds(value) : null;
+            ApplyLiveToActiveTrack(endPoint: Track.EndPoint, updateEndPoint: true);
+            ScheduleSave();
+            OnPropertyChanged(nameof(EndPointSeconds));
+            OnPropertyChanged(nameof(EndPointDisplay));
+            OnPropertyChanged(nameof(PlayableLengthDisplay));
         }
     }
 
@@ -314,16 +311,17 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
     private async Task LoadTrackInfoAsync(Track track)
     {
         IsBusy = true;
+        double duration = 300;
         try
         {
             if (!string.IsNullOrWhiteSpace(track.FilePath) && File.Exists(track.FilePath))
             {
-                await Task.Run(() =>
+                duration = await Task.Run(() =>
                 {
                     var reader = AudioFileReaderCrossPlatform.Create(track.FilePath);
                     try
                     {
-                        TotalDurationSeconds = reader.TotalTime.TotalSeconds;
+                        return reader.TotalTime.TotalSeconds;
                     }
                     finally
                     {
@@ -334,17 +332,14 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
                     }
                 });
             }
-            else
-            {
-                TotalDurationSeconds = 300;
-            }
         }
         catch
         {
-            TotalDurationSeconds = 300;
+            duration = 300;
         }
         finally
         {
+            TotalDurationSeconds = duration;
             IsBusy = false;
             NotifyAll();
         }
@@ -368,6 +363,32 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(PlayableLengthDisplay));
     }
 
+    private void ApplyLiveToActiveTrack(
+        float? volume = null,
+        bool? isLooping = null,
+        TimeSpan? startDelay = null,
+        TimeSpan? fadeOut = null,
+        TimeSpan? startPoint = null,
+        bool updateStartPoint = false,
+        TimeSpan? endPoint = null,
+        bool updateEndPoint = false)
+    {
+        if (Track == null) return;
+        foreach (var live in _playbackEngine.ActiveItems.OfType<PlayingTrackViewModel>()
+            .Where(t => !t.IsPlaylistOwned && t.Track.Id == Track.Id))
+        {
+            live.ApplyLiveSettings(
+                volume: volume,
+                isLooping: isLooping,
+                startDelay: startDelay,
+                fadeOut: fadeOut,
+                startPoint: startPoint,
+                updateStartPoint: updateStartPoint,
+                endPoint: endPoint,
+                updateEndPoint: updateEndPoint);
+        }
+    }
+
     /// <summary>Schedule a debounced save for the current Track. Single
     /// key per track-id so a hundred slider ticks collapse to one DB write.
     /// The closure reads the in-memory model at flush time so it always
@@ -379,19 +400,8 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
         Persistence.Schedule($"Track:{id}", () =>
         {
             if (Track == null) return;
-            bool displayChanged = false;
-            _dbFactory.EditorSave<Core.Models.Track>(id, tracked =>
+            bool saved = _dbFactory.EditorSave<Core.Models.Track>(id, tracked =>
             {
-                // Detect a user-visible change so we can notify other open
-                // windows (Library list, Playlist editor rows, Preset cards)
-                // that they should refresh. Volume / fade / loop / start-end
-                // changes don't surface anywhere else and would otherwise
-                // trigger a wave of reloads on every slider tick.
-                displayChanged =
-                    tracked.Name != Track.Name ||
-                    tracked.Icon != Track.Icon ||
-                    tracked.Tags != Track.Tags;
-
                 tracked.Name = Track.Name;
                 tracked.Tags = Track.Tags;
                 tracked.Icon = Track.Icon;
@@ -405,15 +415,10 @@ public partial class TrackEditorViewModel : ViewModelBase, IDisposable
                 tracked.BusId = Track.BusId;
             });
 
-            if (displayChanged)
+            if (saved)
             {
-                // LibraryRefreshedMessage is the existing fan-out vehicle
-                // — Library, Playlists, Presets all have handlers that
-                // reload on receipt. A targeted TrackMutated message
-                // would be cheaper but requires every consumer to grow
-                // a new subscription. Phase 4 refactor target.
-                CommunityToolkit.Mvvm.Messaging.WeakReferenceMessenger.Default
-                    .Send(new Messages.LibraryRefreshedMessage());
+                WeakReferenceMessenger.Default
+                    .Send(new Messages.TrackUpdatedMessage(id));
             }
         });
     }

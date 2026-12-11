@@ -24,7 +24,7 @@ namespace SoundBoard.UI.ViewModels;
 /// rows — re-attaching them would throw "instance with same key already
 /// tracked" inside the same SaveChanges.
 /// </summary>
-public partial class PlaylistsViewModel : ViewModelBase, IRecipient<LibraryRefreshedMessage>
+public partial class PlaylistsViewModel : ViewModelBase, IRecipient<LibraryRefreshedMessage>, IRecipient<TrackUpdatedMessage>
 {
     private readonly ISoundBoardDbContextFactory _dbFactory;
     private readonly ISamplerChainService _samplerChain;
@@ -148,11 +148,21 @@ public partial class PlaylistsViewModel : ViewModelBase, IRecipient<LibraryRefre
         _samplerLauncher = samplerLauncher;
         _pluginService = pluginService;
         _windowManager = windowManager;
-        WeakReferenceMessenger.Default.Register(this);
+        WeakReferenceMessenger.Default.Register<LibraryRefreshedMessage>(this);
+        WeakReferenceMessenger.Default.Register<TrackUpdatedMessage>(this);
         Reload();
     }
 
     public void Receive(LibraryRefreshedMessage message) => Reload();
+
+    public void Receive(TrackUpdatedMessage message)
+    {
+        if (CurrentItems.Any(i => i.TrackId == message.Value ||
+                                  (i.Preset != null && i.Preset.Tracks.Any(pt => pt.TrackId == message.Value))))
+        {
+            RebuildCurrentItems();
+        }
+    }
 
     [RelayCommand]
     private void OpenFxChain()
@@ -216,6 +226,8 @@ public partial class PlaylistsViewModel : ViewModelBase, IRecipient<LibraryRefre
             .Where(i => i.PlaylistId == SelectedPlaylist.Id)
             .Include(i => i.Track)
             .Include(i => i.Preset)
+                .ThenInclude(pr => pr!.Tracks)
+                    .ThenInclude(pt => pt.Track)
             .OrderBy(i => i.Order)
             .ToList();
 
@@ -399,6 +411,7 @@ public partial class PlaylistsViewModel : ViewModelBase, IRecipient<LibraryRefre
     private void PlaySelected()
     {
         if (SelectedPlaylist == null) return;
+        Persistence.Flush();
         _playbackEngine.PlayPlaylist(SelectedPlaylist);
     }
 

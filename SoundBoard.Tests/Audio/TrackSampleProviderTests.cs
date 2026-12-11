@@ -186,4 +186,232 @@ public class TrackSampleProviderTests
         var p = new TrackSampleProvider(src);
         p.IsSeekable.Should().BeFalse("a live-stream codec exposes IsSeekable=false; UI hides scrub/loop");
     }
+
+    [Fact]
+    public void Play_WithFadeIn_RampsGainFromZeroToUnity()
+    {
+        // 1000 Hz mono = 1000 samples/sec. FadeIn = 0.1s = 100 samples.
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 2);
+        p.Play(TimeSpan.FromMilliseconds(100));
+
+        var buf = new float[150];
+        int read = p.Read(buf, 0, buf.Length);
+
+        read.Should().Be(150);
+        // Sample 0 has multiplier 0/100 = 0.
+        buf[0].Should().Be(0f);
+        // Sample 50 has multiplier 50/100 = 0.5 * raw(51).
+        buf[50].Should().BeApproximately(0.5f * 51f, 0.01f);
+        // Sample 100+ is past fade-in -> full unity gain * raw(101).
+        buf[100].Should().BeApproximately(101f, 0.01f);
+        buf[149].Should().BeApproximately(150f, 0.01f);
+    }
+
+    [Fact]
+    public void Stop_WithFadeOut_RampsGainDownToZeroAndStops()
+    {
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 5);
+        bool stoppedFired = false;
+        p.OnPlaybackStopped = () => stoppedFired = true;
+        p.Play(TimeSpan.Zero);
+
+        // Prime playback so _lastAppliedFadeMultiplier = 1.0f.
+        var warmup = new float[10];
+        p.Read(warmup, 0, warmup.Length);
+
+        // 0.1s = 100 samples fade out.
+        p.Stop(TimeSpan.FromMilliseconds(100));
+
+        var fadeBuf = new float[150];
+        int read = p.Read(fadeBuf, 0, fadeBuf.Length);
+
+        stoppedFired.Should().BeTrue("fade-out reaching zero must fire OnPlaybackStopped");
+        read.Should().BeLessThan(150, "Read terminates once fade reaches zero");
+        // Mid-fade sample 49 (50th fade step) -> multiplier = 1 - 50/100 = 0.5 * raw(60)
+        fadeBuf[49].Should().BeApproximately(0.5f * 60f, 0.05f);
+        // Trailing samples after stop must remain zero.
+        for (int i = read; i < fadeBuf.Length; i++)
+            fadeBuf[i].Should().Be(0f);
+    }
+
+    [Fact]
+    public void Stop_WhileFadingIn_ContinuesSmoothlyFromCurrentGain()
+    {
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 5);
+        bool stoppedFired = false;
+        p.OnPlaybackStopped = () => stoppedFired = true;
+        p.Play(TimeSpan.FromMilliseconds(200)); // 200-sample fade-in
+
+        // Advance 100 samples -> last applied multiplier is 99/200 = 0.495.
+        var part1 = new float[100];
+        p.Read(part1, 0, part1.Length);
+        float lastGain = part1[99] / 100f;
+        lastGain.Should().BeApproximately(0.495f, 0.01f);
+
+        // Stop with 100-sample fade-out.
+        p.Stop(TimeSpan.FromMilliseconds(100));
+        var part2 = new float[150];
+        int read = p.Read(part2, 0, part2.Length);
+
+        stoppedFired.Should().BeTrue();
+        float firstFadeOutGain = part2[0] / 101f;
+        firstFadeOutGain.Should().BeLessThanOrEqualTo(lastGain);
+        firstFadeOutGain.Should().BeGreaterThan(0.4f);
+    }
+
+    [Fact]
+    public void Stop_WhilePausedWithFadeOut_StopsImmediatelyWithoutHanging()
+    {
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 5);
+        bool stoppedFired = false;
+        p.OnPlaybackStopped = () => stoppedFired = true;
+        p.Play(TimeSpan.Zero);
+
+        var warmup = new float[10];
+        p.Read(warmup, 0, warmup.Length);
+
+        p.IsPaused = true;
+        p.Stop(TimeSpan.FromSeconds(2));
+
+        stoppedFired.Should().BeTrue("stopping a paused track must fire OnPlaybackStopped immediately");
+        var buf = new float[64];
+        int read = p.Read(buf, 0, buf.Length);
+        read.Should().Be(0);
+    }
+
+    [Fact]
+    public void Stop_CalledTwiceDuringFadeOut_DoesNotStretchFade()
+    {
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 5);
+        int stopCount = 0;
+        p.OnPlaybackStopped = () => stopCount++;
+        p.Play(TimeSpan.Zero);
+
+        var warmup = new float[10];
+        p.Read(warmup, 0, warmup.Length);
+
+        // First Stop sets a 100-sample fade.
+        p.Stop(TimeSpan.FromMilliseconds(100));
+        var half = new float[50];
+        p.Read(half, 0, half.Length);
+        stopCount.Should().Be(0);
+
+        // Second Stop with a much longer duration should be ignored.
+        p.Stop(TimeSpan.FromSeconds(5));
+
+        var rest = new float[60];
+        int read = p.Read(rest, 0, rest.Length);
+        stopCount.Should().Be(1);
+        read.Should().BeLessThan(60);
+    }
+
+    [Fact]
+    public void NaturalEnd_WithFadeOut_RampsDownToZeroAtEndPoint()
+    {
+        // 2s track with EndPoint=1.0s (1000 samples) and FadeOutDuration=0.2s (200 samples).
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 2);
+        p.EndPoint = TimeSpan.FromSeconds(1);
+        p.FadeOutDuration = TimeSpan.FromMilliseconds(200);
+        bool stoppedFired = false;
+        p.OnPlaybackStopped = () => stoppedFired = true;
+
+        p.Play(TimeSpan.Zero);
+
+        // Read first 800 samples -> unity gain.
+        var pre = new float[800];
+        p.Read(pre, 0, pre.Length);
+        pre[799].Should().BeApproximately(800f, 0.01f);
+
+        // Read remaining 200 samples -> ramps linearly down toward 0.
+        var tail = new float[300];
+        int read = p.Read(tail, 0, tail.Length);
+
+        read.Should().Be(200);
+        stoppedFired.Should().BeTrue();
+        // At index 100 (100 samples remaining out of 200) -> gain 0.5 * raw(901)
+        tail[100].Should().BeApproximately(0.5f * 901f, 0.1f);
+        // Last sample (1 sample remaining out of 200) -> gain 1/200 = 0.005 * raw(1000)
+        tail[199].Should().BeApproximately((1f / 200f) * 1000f, 0.1f);
+    }
+
+    [Fact]
+    public void NaturalEnd_WithStartAndEndPoint_FadesInAndOutWithinClippedRange()
+    {
+        // Clipped range [1.0s, 2.0s] = 1000 samples. FadeIn=0.2s (200), FadeOut=0.2s (200).
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 4);
+        p.StartPoint = TimeSpan.FromSeconds(1);
+        p.EndPoint = TimeSpan.FromSeconds(2);
+        p.FadeOutDuration = TimeSpan.FromMilliseconds(200);
+        bool stopped = false;
+        p.OnPlaybackStopped = () => stopped = true;
+
+        p.Play(TimeSpan.FromMilliseconds(200));
+
+        var buf = new float[1200];
+        int read = p.Read(buf, 0, buf.Length);
+
+        read.Should().Be(1000);
+        stopped.Should().BeTrue();
+        buf[0].Should().Be(0f, "first sample starts at 0 due to fade-in");
+        buf[500].Should().BeApproximately(1501f, 0.1f, "middle sample is at unity gain");
+        (buf[999] / 2000f).Should().BeLessThan(0.02f, "last sample approaches zero due to fade-out");
+    }
+
+    [Fact]
+    public void NaturalEnd_OverlappingFadeInAndFadeOut_StaysContinuousAndBounded()
+    {
+        // 0.2s clip (200 samples), FadeIn=0.15s (150), FadeOut=0.15s (150) -> overlap in middle.
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 2);
+        p.EndPoint = TimeSpan.FromMilliseconds(200);
+        p.FadeOutDuration = TimeSpan.FromMilliseconds(150);
+        p.Play(TimeSpan.FromMilliseconds(150));
+
+        var buf = new float[250];
+        int read = p.Read(buf, 0, buf.Length);
+
+        read.Should().Be(200);
+        for (int i = 0; i < read; i++)
+        {
+            float gain = buf[i] / (i + 1);
+            gain.Should().BeInRange(0f, 1.001f);
+        }
+        buf[0].Should().Be(0f);
+        (buf[199] / 200f).Should().BeLessThan(0.02f);
+    }
+
+    [Fact]
+    public void NaturalEnd_WhenLooping_DoesNotFadeOutAtEndPoint()
+    {
+        var p = MakeProvider(sampleRate: 1000, channels: 1, durationSeconds: 2);
+        p.EndPoint = TimeSpan.FromSeconds(1);
+        p.FadeOutDuration = TimeSpan.FromMilliseconds(200);
+        p.IsLooping = true;
+        p.Play(TimeSpan.Zero);
+
+        var pre = new float[900];
+        p.Read(pre, 0, pre.Length);
+
+        var tail = new float[100];
+        p.Read(tail, 0, tail.Length);
+        // Even in the last 100 samples before EndPoint, looping keeps unity gain.
+        tail[99].Should().BeApproximately(1000f, 0.01f);
+    }
+
+    [Fact]
+    public void NonSeekable_Source_ReadsNormallyWithoutIntOverflow()
+    {
+        var src = new FakeSeekableSampleProvider(sampleRate: 48000, channels: 2, duration: TimeSpan.FromSeconds(1), seekable: false);
+        var p = new TrackSampleProvider(src)
+        {
+            EndPoint = TimeSpan.MaxValue,
+            FadeOutDuration = TimeSpan.FromSeconds(1)
+        };
+        p.Play(TimeSpan.Zero);
+
+        var buf = new float[16];
+        int read = p.Read(buf, 0, buf.Length);
+        read.Should().Be(16);
+        buf[0].Should().Be(1f);
+        buf[15].Should().Be(16f);
+    }
 }

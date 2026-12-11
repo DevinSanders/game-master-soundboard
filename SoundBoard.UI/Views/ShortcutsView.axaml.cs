@@ -354,6 +354,12 @@ public partial class ShortcutsView : UserControl
         Vm.OpenSamplerEditorFor(btnVm);
     }
 
+    private void OnEditShortcutTargetClicked(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem mi || mi.DataContext is not ViewModels.ShortcutButtonViewModel btnVm) return;
+        Vm?.OpenTargetEditorFor(btnVm);
+    }
+
     /// <summary>Open a small dialog to set/clear the bus override for a
     /// Track-targeting shortcut. The combobox shows "(Inherit from track)"
     /// as the null option plus every configured bus. On Save the VM

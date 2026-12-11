@@ -88,11 +88,13 @@ public partial class ShortcutButtonViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>True when this button targets a <see cref="Track"/>.
-    /// The bus-override menu item is hidden for Preset / Playlist
-    /// shortcuts (those defer to their target's own routing — Playlists
-    /// never override per the design spec; Presets carry their own
-    /// override).</summary>
+    /// The bus-override and edit-track menu items are shown only for Track
+    /// targets (Preset / Playlist shortcuts have their own targets).</summary>
     public bool IsTrackTarget => _model.TrackId.HasValue;
+
+    /// <summary>True when this button targets a <see cref="Preset"/>.
+    /// Drives visibility of the Edit Preset menu item.</summary>
+    public bool IsPresetTarget => _model.PresetId.HasValue;
 
     [ObservableProperty]
     private IBrush _outlineBrush = Brushes.Transparent;

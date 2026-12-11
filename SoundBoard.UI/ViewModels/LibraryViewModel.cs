@@ -25,7 +25,7 @@ namespace SoundBoard.UI.ViewModels;
 /// when the soundboard's selected page changes (so the "send to page" menu
 /// item targets the right page).
 /// </summary>
-public partial class LibraryViewModel : ViewModelBase, IRecipient<ShortcutPageChangedMessage>, IRecipient<LibraryRefreshedMessage>
+public partial class LibraryViewModel : ViewModelBase, IRecipient<ShortcutPageChangedMessage>, IRecipient<LibraryRefreshedMessage>, IRecipient<TrackUpdatedMessage>
 {
     private readonly ISoundBoardDbContextFactory _dbFactory;
     private readonly IAudioPlaybackEngine _playbackEngine;
@@ -94,6 +94,7 @@ public partial class LibraryViewModel : ViewModelBase, IRecipient<ShortcutPageCh
 
         WeakReferenceMessenger.Default.Register<ShortcutPageChangedMessage>(this);
         WeakReferenceMessenger.Default.Register<LibraryRefreshedMessage>(this);
+        WeakReferenceMessenger.Default.Register<TrackUpdatedMessage>(this);
 
         LoadTracks();
         LoadPages();
@@ -110,6 +111,38 @@ public partial class LibraryViewModel : ViewModelBase, IRecipient<ShortcutPageCh
         // invalidate — every reload pulls live data. Just re-query.
         LoadTracks();
         LoadPages();
+    }
+
+    public void Receive(TrackUpdatedMessage message)
+    {
+        using var db = _dbFactory.CreateDbContext();
+        var fresh = db.Tracks.AsNoTracking().FirstOrDefault(t => t.Id == message.Value);
+        if (fresh == null) return;
+
+        bool tagsChanged = false;
+        for (int i = 0; i < Tracks.Count; i++)
+        {
+            if (Tracks[i].Id == fresh.Id)
+            {
+                tagsChanged = !string.Equals(Tracks[i].Tags, fresh.Tags, StringComparison.Ordinal);
+                Tracks[i] = fresh;
+                break;
+            }
+        }
+        for (int i = 0; i < FilteredTracks.Count; i++)
+        {
+            if (FilteredTracks[i].Id == fresh.Id)
+            {
+                FilteredTracks[i] = fresh;
+                break;
+            }
+        }
+
+        if (tagsChanged)
+        {
+            RebuildFacets();
+            UpdateFilters();
+        }
     }
 
     private void LoadPages()
@@ -467,12 +500,15 @@ public partial class LibraryViewModel : ViewModelBase, IRecipient<ShortcutPageCh
     {
         if (track != null)
         {
+            using var db = _dbFactory.CreateDbContext();
+            var fresh = db.Tracks.AsNoTracking().FirstOrDefault(t => t.Id == track.Id) ?? track;
+
             // Resolve through DI so future constructor dependencies (and
             // the Phase 4 generic editor-save helper) flow in without
             // touching every call site. Factory pattern matches the
             // PresetEditor route already in use.
             var editorVm = _trackEditorFactory();
-            editorVm.Track = track;
+            editorVm.Track = fresh;
             // Sized to comfortably show the waveform preview, every settings
             // row, AND the Save button without scrolling. ScrollViewer still
             // kicks in if the user shrinks the window or installs plugins

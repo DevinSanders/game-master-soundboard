@@ -36,12 +36,23 @@ public partial class PlayingTrackViewModel : PlayingItemViewModelBase, IAudioSam
     [ObservableProperty]
     private bool _isPlaylistOwned;
 
+    private TimeSpan _fadeOutDuration;
+
     /// <summary>Effective fade-out duration for this running instance. Seeded
     /// from the Track row, but the playlist engine overrides it when a
     /// playlist-wide fade-out is configured. Stop() reads from here, not
     /// from <see cref="Track"/>, so the override applies even on user-driven
-    /// stops.</summary>
-    public TimeSpan FadeOutDuration { get; set; }
+    /// stops. Also propagates to <see cref="TrackSampleProvider.FadeOutDuration"/>
+    /// so natural-end playback fades out smoothly.</summary>
+    public TimeSpan FadeOutDuration
+    {
+        get => _fadeOutDuration;
+        set
+        {
+            _fadeOutDuration = value;
+            _provider.FadeOutDuration = value;
+        }
+    }
 
     public double TotalSeconds => _provider.TotalTime.TotalSeconds;
 
@@ -159,6 +170,47 @@ public partial class PlayingTrackViewModel : PlayingItemViewModelBase, IAudioSam
     public override void Stop()
     {
         _provider.Stop(FadeOutDuration);
+    }
+
+    /// <summary>Live-edit hook for TrackEditorViewModel — updates the running
+    /// provider when the user edits the track while it is playing.</summary>
+    public void ApplyLiveSettings(
+        float? volume = null,
+        bool? isLooping = null,
+        TimeSpan? startDelay = null,
+        TimeSpan? fadeOut = null,
+        TimeSpan? startPoint = null,
+        bool updateStartPoint = false,
+        TimeSpan? endPoint = null,
+        bool updateEndPoint = false)
+    {
+        if (volume.HasValue) Volume = volume.Value;
+        if (isLooping.HasValue) IsLooping = isLooping.Value;
+        if (startDelay.HasValue) _provider.StartDelay = startDelay.Value;
+        if (fadeOut.HasValue) FadeOutDuration = fadeOut.Value;
+
+        if (updateStartPoint)
+        {
+            var effectiveStart = startPoint ?? TimeSpan.Zero;
+            _provider.StartPoint = effectiveStart;
+            if (_provider.IsSeekable && _provider.Position < effectiveStart)
+            {
+                _provider.Position = effectiveStart;
+                PositionSeconds = effectiveStart.TotalSeconds;
+            }
+        }
+
+        if (updateEndPoint)
+        {
+            _provider.EndPoint = endPoint ?? _provider.TotalTime;
+        }
+
+        if (updateStartPoint || updateEndPoint)
+        {
+            OnPropertyChanged(nameof(EffectiveDurationSeconds));
+            OnPropertyChanged(nameof(RelativePositionSeconds));
+            OnPropertyChanged(nameof(TimeDisplay));
+        }
     }
 
     partial void OnPositionSecondsChanged(double value)

@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using SoundBoard.Core.Models;
 using SoundBoard.UI.Messages;
 using SoundBoard.UI.Services;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -20,7 +21,7 @@ namespace SoundBoard.UI.ViewModels;
 /// Registered as singleton so other windows can target the currently-active
 /// page when adding shortcuts.
 /// </summary>
-public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAddedMessage>, IRecipient<LibraryRefreshedMessage>, IRecipient<ShortcutsReorderedMessage>
+public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAddedMessage>, IRecipient<LibraryRefreshedMessage>, IRecipient<ShortcutsReorderedMessage>, IRecipient<TrackUpdatedMessage>, IDisposable
 {
     private readonly ISoundBoardDbContextFactory _dbFactory;
     private readonly IAudioPlaybackEngine _playbackEngine;
@@ -29,6 +30,8 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
     private readonly ISamplerLauncherService _samplerLauncher;
     private readonly IPluginService _pluginService;
     private readonly ISoundboardLockService _lock;
+    private readonly Func<TrackEditorViewModel> _trackEditorFactory;
+    private readonly Func<PresetEditorViewModel> _presetEditorFactory;
 
     /// <summary>Full set of pages in the library, ordered by OrderIndex.
     /// Used internally for lookups and as the source for
@@ -60,7 +63,8 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
 
     public ShortcutsViewModel(ISoundBoardDbContextFactory dbFactory, IAudioPlaybackEngine playbackEngine, IWindowManagerService windowManager,
         ISamplerChainService samplerChain, ISamplerLauncherService samplerLauncher, IPluginService pluginService,
-        ISoundboardLockService lockService)
+        ISoundboardLockService lockService, Func<TrackEditorViewModel> trackEditorFactory,
+        Func<PresetEditorViewModel> presetEditorFactory)
     {
         _dbFactory = dbFactory;
         _playbackEngine = playbackEngine;
@@ -69,11 +73,14 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
         _samplerLauncher = samplerLauncher;
         _pluginService = pluginService;
         _lock = lockService;
+        _trackEditorFactory = trackEditorFactory;
+        _presetEditorFactory = presetEditorFactory;
         _lock.Changed += () => OnPropertyChanged(nameof(IsLocked));
 
         WeakReferenceMessenger.Default.Register<ShortcutAddedMessage>(this);
         WeakReferenceMessenger.Default.Register<LibraryRefreshedMessage>(this);
         WeakReferenceMessenger.Default.Register<ShortcutsReorderedMessage>(this);
+        WeakReferenceMessenger.Default.Register<TrackUpdatedMessage>(this);
         LoadPages();
     }
 
@@ -111,6 +118,15 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
         // page. Only reload when it's the page we're currently displaying.
         if (SelectedPage != null && message.Value == SelectedPage.Id)
             ReloadCurrentPage();
+    }
+
+    public void Receive(TrackUpdatedMessage message)
+    {
+        if (Pages.Any(p => p.Buttons.Any(b => b.TrackId == message.Value ||
+                                              (b.Preset != null && b.Preset.Tracks.Any(pt => pt.TrackId == message.Value)))))
+        {
+            ReloadCurrentPage();
+        }
     }
 
     private System.Collections.Generic.List<ShortcutPage> QueryPagesFromDb()
@@ -256,6 +272,32 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
 
         // Track target (or empty button) → open the shortcut's own chain.
         _samplerLauncher.Open(SoundBoard.Core.Models.SamplerOwnerType.Shortcut, btn.ModelId, btn.Label ?? "");
+    }
+
+    /// <summary>Open the Track Editor or Preset Editor for the item this
+    /// shortcut button points to, fetching the latest DB state first so
+    /// edits start from persisted values.</summary>
+    public void OpenTargetEditorFor(ShortcutButtonViewModel btn)
+    {
+        var model = btn.ButtonModel;
+        if (model.TrackId is int trackId)
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var freshTrack = db.Tracks.AsNoTracking().FirstOrDefault(t => t.Id == trackId) ?? model.Track;
+            if (freshTrack == null) return;
+
+            var editorVm = _trackEditorFactory();
+            editorVm.Track = freshTrack;
+            _windowManager.ShowWindow(editorVm, key: $"track-editor-{freshTrack.Id}",
+                title: $"Edit Track - {freshTrack.Name}", width: 900, height: 820);
+        }
+        else if (model.PresetId is int presetId)
+        {
+            var editor = _presetEditorFactory();
+            editor.LoadPreset(presetId);
+            _windowManager.ShowWindow(editor, key: $"preset-editor-{presetId}",
+                title: $"Preset: {editor.Preset?.Name ?? model.Preset?.Name ?? ""}", width: 1100, height: 700);
+        }
     }
 
     public void SwapButtons(ShortcutButtonViewModel source, ShortcutButtonViewModel target)
@@ -570,5 +612,12 @@ public partial class ShortcutsViewModel : ViewModelBase, IRecipient<ShortcutAdde
         var popped = new PoppedShortcutPageViewModel(_dbFactory, _playbackEngine, _lock, SelectedPage);
         _windowManager.ShowWindow(popped, $"shortcut-page-{SelectedPage.Id}",
                                   $"SoundBoard - {SelectedPage.Name}", 1000, 800);
+    }
+
+    public void Dispose()
+    {
+        WeakReferenceMessenger.Default.UnregisterAll(this);
+        foreach (var vm in CurrentButtons) vm.Dispose();
+        CurrentButtons.Clear();
     }
 }

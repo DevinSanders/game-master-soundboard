@@ -114,6 +114,7 @@ public partial class PlayingPresetViewModel : PlayingItemViewModelBase, IAudioSa
         child.Provider.IsLooping = isLooping;
         child.Provider.StartDelay = startDelay;
         child.FadeOutDuration = fadeOut;
+        child.Provider.FadeOutDuration = fadeOut;
     }
 
     public override void Stop()
@@ -124,7 +125,6 @@ public partial class PlayingPresetViewModel : PlayingItemViewModelBase, IAudioSa
         foreach (var c in _children)
         {
             if (c.Stopped) continue;
-            c.Provider.IsPaused = false;
             c.Provider.Stop(c.FadeOutDuration);
         }
     }
@@ -145,6 +145,10 @@ public partial class PlayingPresetViewModel : PlayingItemViewModelBase, IAudioSa
     /// only fires once at Play() time, which has already happened.</summary>
     public void SetAllChildrenFadeOut(TimeSpan fadeOut)
     {
-        foreach (var c in _children) c.FadeOutDuration = fadeOut;
+        foreach (var c in _children)
+        {
+            c.FadeOutDuration = fadeOut;
+            c.Provider.FadeOutDuration = fadeOut;
+        }
     }
 }

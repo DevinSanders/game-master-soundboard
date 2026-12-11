@@ -155,6 +155,10 @@
                                     <MenuItem Header="🖌 Icon color..." Click="OnSetButtonIconColorClicked" />
                                     <MenuItem Header="🟦 Button color..." Click="OnSetButtonColorClicked" />
                                     <MenuItem Header="🎛 FX Chain..." Click="OnConfigureShortcutSamplersClicked" />
+                                    <MenuItem Header="🎵 Edit Track..." Click="OnEditShortcutTargetClicked"
+                                              IsVisible="{Binding IsTrackTarget}" />
+                                    <MenuItem Header="🎬 Edit Preset..." Click="OnEditShortcutTargetClicked"
+                                              IsVisible="{Binding IsPresetTarget}" />
                                     <MenuItem Header="🎚 Bus override..." Click="OnSetButtonBusOverrideClicked"
                                               IsVisible="{Binding IsTrackTarget}" />
                                     <Separator />

@@ -24,7 +24,7 @@ namespace SoundBoard.UI.ViewModels;
 /// </summary>
 public partial class PoppedShortcutPageViewModel : ViewModelBase,
     IRecipient<ShortcutAddedMessage>, IRecipient<LibraryRefreshedMessage>,
-    IRecipient<ShortcutsReorderedMessage>, IDisposable
+    IRecipient<ShortcutsReorderedMessage>, IRecipient<TrackUpdatedMessage>, IDisposable
 {
     private readonly ISoundBoardDbContextFactory _dbFactory;
     private readonly IAudioPlaybackEngine _playbackEngine;
@@ -61,6 +61,7 @@ public partial class PoppedShortcutPageViewModel : ViewModelBase,
         WeakReferenceMessenger.Default.Register<ShortcutAddedMessage>(this);
         WeakReferenceMessenger.Default.Register<LibraryRefreshedMessage>(this);
         WeakReferenceMessenger.Default.Register<ShortcutsReorderedMessage>(this);
+        WeakReferenceMessenger.Default.Register<TrackUpdatedMessage>(this);
 
         ReloadButtons();
     }
@@ -83,6 +84,15 @@ public partial class PoppedShortcutPageViewModel : ViewModelBase,
         // Reload only when the message targets THIS page — other popouts /
         // the main window send the same message for their own pages.
         if (message.Value == PageId) ReloadButtons();
+    }
+
+    public void Receive(TrackUpdatedMessage message)
+    {
+        if (CurrentButtons.Any(b => b.ButtonModel.TrackId == message.Value ||
+                                    (b.ButtonModel.Preset != null && b.ButtonModel.Preset.Tracks.Any(pt => pt.TrackId == message.Value))))
+        {
+            ReloadButtons();
+        }
     }
 
     private void ReloadButtons()

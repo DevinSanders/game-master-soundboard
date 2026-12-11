@@ -89,13 +89,27 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
         set => Volatile.Write(ref _volumeBits, BitConverter.SingleToInt32Bits(value));
     }
 
+    private long _fadeOutDurationTicks;
+    public TimeSpan FadeOutDuration
+    {
+        get => new TimeSpan(Volatile.Read(ref _fadeOutDurationTicks));
+        set => Volatile.Write(ref _fadeOutDurationTicks, value.Ticks);
+    }
+
     // Silence countdown — driven from Play() (initial delay) and from the
     // loop-back path in Read() (between iterations). Read() emits zeros
     // until it hits zero, then resumes at StartPoint.
     private int _startGapSamplesRemaining = 0;
-    
-    // Fade state
+
+    // Cross-thread stop/fade requests (UI thread writes, audio thread consumes)
+    private int _pendingFadeOutSamples = 0;
+    private int _immediateStopRequested = 0;
+    private int _isManualFadingOut = 0;
+
+    // Audio-thread-owned fade state
     private float _currentFadeMultiplier = 1.0f;
+    private float _fadeStartMultiplier = 1.0f;
+    private float _lastAppliedFadeMultiplier = 1.0f;
     private int _fadeSamplePosition = 0;
     private int _fadeSampleCount = 0;
     private enum FadeState { None, FadingIn, FadingOut }
@@ -113,7 +127,10 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
     public void Play(TimeSpan fadeInDuration)
     {
         _source.Position = StartPoint;
-        _stoppedTriggered = false;
+        Volatile.Write(ref _stoppedTriggered, 0);
+        Volatile.Write(ref _immediateStopRequested, 0);
+        Volatile.Write(ref _pendingFadeOutSamples, 0);
+        Volatile.Write(ref _isManualFadingOut, 0);
 
         // Initial silence — applied before the first sample is heard so
         // presets can stagger track start times.
@@ -121,40 +138,80 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
         {
             _startGapSamplesRemaining = (int)(StartDelay.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
         }
+        else
+        {
+            _startGapSamplesRemaining = 0;
+        }
 
-        if (fadeInDuration > TimeSpan.Zero)
+        long fadeInSamples = fadeInDuration > TimeSpan.Zero
+            ? (long)(fadeInDuration.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels)
+            : 0;
+
+        if (fadeInSamples > 0)
         {
             _fadeState = FadeState.FadingIn;
-            _fadeSampleCount = (int)(fadeInDuration.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
+            _fadeSampleCount = (int)Math.Min(int.MaxValue, fadeInSamples);
             _fadeSamplePosition = 0;
             _currentFadeMultiplier = 0.0f;
+            _fadeStartMultiplier = 0.0f;
+            _lastAppliedFadeMultiplier = 0.0f;
         }
         else
         {
             _fadeState = FadeState.None;
             _currentFadeMultiplier = 1.0f;
+            _fadeStartMultiplier = 1.0f;
+            _lastAppliedFadeMultiplier = 1.0f;
         }
     }
 
     public void Stop(TimeSpan fadeOutDuration)
     {
-        if (fadeOutDuration > TimeSpan.Zero)
+        long fadeSamplesLong = fadeOutDuration > TimeSpan.Zero
+            ? (long)(fadeOutDuration.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels)
+            : 0;
+
+        if (IsPaused || fadeOutDuration <= TimeSpan.Zero || fadeSamplesLong <= 0)
         {
-            _fadeState = FadeState.FadingOut;
-            _fadeSampleCount = (int)(fadeOutDuration.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
-            _fadeSamplePosition = 0;
-            // current fade multiplier stays whatever it is, and ramps down to 0
-        }
-        else
-        {
-            _currentFadeMultiplier = 0.0f;
+            Volatile.Write(ref _immediateStopRequested, 1);
             TriggerStopped();
+            return;
         }
+
+        if (Volatile.Read(ref _isManualFadingOut) != 0 || Volatile.Read(ref _pendingFadeOutSamples) > 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _pendingFadeOutSamples, (int)Math.Min(int.MaxValue, fadeSamplesLong));
     }
 
     public int Read(float[] buffer, int offset, int count)
     {
-        if (_currentFadeMultiplier <= 0f && _fadeState == FadeState.FadingOut)
+        if (Volatile.Read(ref _immediateStopRequested) != 0)
+        {
+            TriggerStopped();
+            return 0;
+        }
+
+        int pendingFadeOut = Interlocked.Exchange(ref _pendingFadeOutSamples, 0);
+        if (pendingFadeOut > 0)
+        {
+            if (_lastAppliedFadeMultiplier <= 0f)
+            {
+                Volatile.Write(ref _immediateStopRequested, 1);
+                TriggerStopped();
+                return 0;
+            }
+
+            _fadeState = FadeState.FadingOut;
+            Volatile.Write(ref _isManualFadingOut, 1);
+            _fadeStartMultiplier = _lastAppliedFadeMultiplier;
+            _fadeSampleCount = pendingFadeOut;
+            _fadeSamplePosition = 0;
+        }
+
+        if (_fadeState == FadeState.FadingOut && _currentFadeMultiplier <= 0f)
         {
             TriggerStopped();
             return 0;
@@ -182,18 +239,38 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
                 continue;
             }
 
-            TimeSpan currentPosition = _source.Position;
-            if (currentPosition >= EndPoint)
+            TimeSpan endPoint = EndPoint;
+            bool hasFiniteEnd = endPoint < TimeSpan.MaxValue;
+            long samplesRemaining;
+            int samplesToRead;
+
+            if (hasFiniteEnd)
             {
-                if (IsLooping) { BeginLoopReturn(); continue; }
-                TriggerStopped();
-                break;
+                TimeSpan currentPosition = _source.Position;
+                if (currentPosition >= endPoint)
+                {
+                    if (IsLooping) { BeginLoopReturn(); continue; }
+                    TriggerStopped();
+                    break;
+                }
+
+                var timeRemaining = endPoint - currentPosition;
+                samplesRemaining = (long)(timeRemaining.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
+                if (samplesRemaining <= 0)
+                {
+                    if (IsLooping) { BeginLoopReturn(); continue; }
+                    TriggerStopped();
+                    break;
+                }
+
+                samplesToRead = (int)Math.Min(count - samplesRead, samplesRemaining);
+            }
+            else
+            {
+                samplesRemaining = long.MaxValue;
+                samplesToRead = count - samplesRead;
             }
 
-            var timeRemaining = EndPoint - currentPosition;
-            var samplesRemaining = (int)(timeRemaining.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
-
-            int samplesToRead = Math.Min(count - samplesRead, samplesRemaining);
             if (samplesToRead <= 0)
             {
                 if (IsLooping) { BeginLoopReturn(); continue; }
@@ -207,6 +284,17 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
                 if (IsLooping) { BeginLoopReturn(); continue; }
                 TriggerStopped();
                 break;
+            }
+
+            float volume = Volume;
+            long endFadeSamples = 0;
+            if (_fadeState != FadeState.FadingOut && !IsLooping && hasFiniteEnd)
+            {
+                var fo = FadeOutDuration;
+                if (fo > TimeSpan.Zero)
+                {
+                    endFadeSamples = (long)(fo.TotalSeconds * WaveFormat.SampleRate * WaveFormat.Channels);
+                }
             }
 
             for (int i = 0; i < read; i++)
@@ -223,21 +311,37 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
                 }
                 else if (_fadeState == FadeState.FadingOut)
                 {
-                    _currentFadeMultiplier = Math.Max(0f, _currentFadeMultiplier - (1.0f / _fadeSampleCount));
-                    if (_currentFadeMultiplier <= 0.0f)
+                    _fadeSamplePosition++;
+                    float progress = (float)_fadeSamplePosition / _fadeSampleCount;
+                    _currentFadeMultiplier = Math.Max(0f, _fadeStartMultiplier * (1.0f - progress));
+                    if (_fadeSamplePosition >= _fadeSampleCount || _currentFadeMultiplier <= 0.0f)
                     {
                         for (int j = i; j < read; j++) buffer[offset + samplesRead + j] = 0f;
-                        read = i; 
+                        _currentFadeMultiplier = 0f;
+                        _lastAppliedFadeMultiplier = 0f;
+                        read = i;
                         TriggerStopped();
                         break;
                     }
                 }
 
-                buffer[offset + samplesRead + i] *= (Volume * _currentFadeMultiplier);
+                float effectiveFade = _currentFadeMultiplier;
+                if (endFadeSamples > 0)
+                {
+                    long rem = samplesRemaining - i;
+                    if (rem < endFadeSamples)
+                    {
+                        float endMult = rem <= 0 ? 0f : (float)rem / endFadeSamples;
+                        effectiveFade = Math.Min(effectiveFade, endMult);
+                    }
+                }
+
+                _lastAppliedFadeMultiplier = effectiveFade;
+                buffer[offset + samplesRead + i] *= (volume * effectiveFade);
             }
 
             samplesRead += read;
-            
+
             if (_fadeState == FadeState.FadingOut && _currentFadeMultiplier <= 0f)
             {
                 break;
@@ -268,12 +372,11 @@ public class TrackSampleProvider : ISampleProvider, IDisposable
         }
     }
 
-    private bool _stoppedTriggered = false;
+    private int _stoppedTriggered;
     private void TriggerStopped()
     {
-        if (!_stoppedTriggered)
+        if (Interlocked.Exchange(ref _stoppedTriggered, 1) == 0)
         {
-            _stoppedTriggered = true;
             OnPlaybackStopped?.Invoke();
         }
     }

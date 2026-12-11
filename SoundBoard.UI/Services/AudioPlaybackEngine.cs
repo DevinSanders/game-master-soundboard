@@ -182,6 +182,19 @@ public class AudioPlaybackEngine : IAudioPlaybackEngine, IDisposable
         var existing = FindStandaloneTrack(track.Id);
         if (existing != null) { existing.IsPaused = false; return; }
 
+        // When activated from a shortcut, re-query the Track row fresh from
+        // the DB so edits made in TrackEditor (StartPoint, EndPoint, fades,
+        // volume, etc.) apply immediately even if the shortcut's cached entity
+        // predated the edit. Direct PlayTrack calls without a shortcut keep
+        // the caller-supplied Track (UriActivationHandler relies on that to
+        // pass per-URI overrides).
+        if (fromShortcutId.HasValue)
+        {
+            using var db = _dbContextFactory.CreateDbContext();
+            var fresh = db.Tracks.AsNoTracking().FirstOrDefault(t => t.Id == track.Id);
+            if (fresh != null) track = fresh;
+        }
+
         // A library-track Track has no per-target chain. The only owner a
         // shortcut-of-track activation produces is the shortcut itself.
         var owners = fromShortcutId.HasValue
@@ -290,7 +303,6 @@ public class AudioPlaybackEngine : IAudioPlaybackEngine, IDisposable
         var existing = FindStandaloneTrack(track.Id);
         if (existing != null)
         {
-            existing.IsPaused = false;
             existing.Stop();
         }
     }
@@ -328,6 +340,17 @@ public class AudioPlaybackEngine : IAudioPlaybackEngine, IDisposable
         // the playlist is driving (which the user can't see).
         var existing = FindStandalonePreset(preset.Id);
         if (existing != null) { existing.IsPaused = false; return; }
+
+        using (var db = _dbContextFactory.CreateDbContext())
+        {
+            var fresh = db.Presets
+                .AsNoTracking()
+                .Include(p => p.Tracks)
+                    .ThenInclude(pt => pt.Track)
+                .FirstOrDefault(p => p.Id == preset.Id);
+            if (fresh != null) preset = fresh;
+        }
+
         SpawnPreset(preset, onCompleted: null, fromShortcutId: fromShortcutId);
     }
 
@@ -477,6 +500,7 @@ public class AudioPlaybackEngine : IAudioPlaybackEngine, IDisposable
         List<PlaylistItem> freshItems;
         using (var db = _dbContextFactory.CreateDbContext())
         {
+            playlist = db.Playlists.AsNoTracking().FirstOrDefault(p => p.Id == playlist.Id) ?? playlist;
             freshItems = db.PlaylistItems
                 .AsNoTracking()
                 .Where(i => i.PlaylistId == playlist.Id)
@@ -869,9 +893,10 @@ public class AudioPlaybackEngine : IAudioPlaybackEngine, IDisposable
 
         var trackProvider = new TrackSampleProvider(seekable)
         {
-            Volume = 1.0f,
+            Volume = track.Volume,
             StartPoint = track.StartPoint ?? TimeSpan.Zero,
             EndPoint = track.EndPoint ?? seekable.TotalTime,
+            FadeOutDuration = track.FadeOutDuration,
             IsLooping = track.IsLooping,
             StartDelay = track.StartDelay
         };

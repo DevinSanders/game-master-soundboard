@@ -16,7 +16,7 @@ namespace SoundBoard.UI.ViewModels;
 /// Top-level Presets window — list of presets with create/rename/delete.
 /// Opening a preset launches a <see cref="PresetEditorViewModel"/> window.
 /// </summary>
-public partial class PresetsViewModel : ViewModelBase, IRecipient<LibraryRefreshedMessage>, IRecipient<PresetItemsChangedMessage>
+public partial class PresetsViewModel : ViewModelBase, IRecipient<LibraryRefreshedMessage>, IRecipient<PresetItemsChangedMessage>, IRecipient<TrackUpdatedMessage>
 {
     private readonly ISoundBoardDbContextFactory _dbFactory;
     private readonly IWindowManagerService _windowManager;
@@ -44,12 +44,19 @@ public partial class PresetsViewModel : ViewModelBase, IRecipient<LibraryRefresh
         _samplerChain = samplerChain;
         WeakReferenceMessenger.Default.Register<LibraryRefreshedMessage>(this);
         WeakReferenceMessenger.Default.Register<PresetItemsChangedMessage>(this);
+        WeakReferenceMessenger.Default.Register<TrackUpdatedMessage>(this);
         Reload();
     }
 
     public void Receive(LibraryRefreshedMessage message) => Reload();
 
     public void Receive(PresetItemsChangedMessage message) => Reload();
+
+    public void Receive(TrackUpdatedMessage message)
+    {
+        if (Presets.Any(p => p.Tracks.Any(pt => pt.TrackId == message.Value)))
+            Reload();
+    }
 
     public void Reload()
     {
