@@ -18,6 +18,6 @@ elseif ($key.Count -eq 0) {
   Write-Warning "$($packageArgs.packageName) is not installed."
 }
 else {
-  Write-Warning "$($key.Count) matches found for $($packageArgs.softwareName). Skipping uninstall — clean up manually."
+  Write-Warning "$($key.Count) matches found for $($packageArgs.softwareName). Skipping uninstall - clean up manually."
   $key | ForEach-Object { Write-Warning "  - $($_.DisplayName) ($($_.UninstallString))" }
 }

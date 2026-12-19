@@ -481,6 +481,23 @@ jobs:
           Write-Host "  URL:     $url"
           Write-Host "  SHA256:  $sha256"
 
+      - name: Validate Chocolatey scripts (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem packaging\windows\chocolatey\tools -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              foreach ($e in $errors) {
+                Write-Error "$($_.Name):$($e.Extent.StartLineNumber): $($e.Message)"
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+
       - name: Pack
         shell: pwsh
         run: |

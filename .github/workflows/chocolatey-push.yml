@@ -1,0 +1,80 @@
+name: Push Chocolatey Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'GitHub Release tag whose .nupkg asset to push (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    name: Push to Chocolatey
+    runs-on: windows-latest
+    steps:
+      - name: Download .nupkg from GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "tag input is required."
+          }
+          $version = $tag -replace '^v', ''
+          if ($version -like '*-*') {
+            throw "Refusing to push prerelease version '$version' to the Chocolatey community feed."
+          }
+          $pkgName = "gmsoundboard.$version.nupkg"
+          New-Item -ItemType Directory -Force chocolatey-out | Out-Null
+          gh release download $tag `
+            --repo ${{ github.repository }} `
+            --pattern $pkgName `
+            --dir chocolatey-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "chocolatey-out\$pkgName")) {
+            throw "Expected $pkgName to be downloaded from release $tag."
+          }
+
+      - name: Validate Chocolatey scripts in .nupkg (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $pkg = Get-ChildItem chocolatey-out -Filter *.nupkg | Select-Object -First 1
+          if (-not $pkg) { throw "No .nupkg found in chocolatey-out/." }
+          $verifyDir = Join-Path $PWD 'chocolatey-verify'
+          if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($pkg.FullName, $verifyDir)
+          $failed = $false
+          Get-ChildItem (Join-Path $verifyDir 'tools') -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              foreach ($e in $errors) {
+                Write-Error "$($_.Name):$($e.Extent.StartLineNumber): $($e.Message)"
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Push to Chocolatey
+        shell: pwsh
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CHOCO_API_KEY)) {
+            throw "CHOCO_API_KEY secret is not configured."
+          }
+          $pkg = Get-ChildItem chocolatey-out -Filter *.nupkg | Select-Object -First 1
+          if (-not $pkg) { throw "No .nupkg found in chocolatey-out/ to push." }
+          Write-Host "Pushing $($pkg.Name) to the Chocolatey community feed..."
+          choco push $pkg.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
